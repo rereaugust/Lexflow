@@ -18,7 +18,7 @@ export default function App() {
         });
         setStatus('APROVADO: Menu de compartilhamento aberto com sucesso!');
       } else {
-        setStatus('RESSALVA: Este navegador nao suporta compartilhamento direto de arquivos (usar download padrao como fallback).');
+        setStatus('RESSALVA: Este navegador nao suporta compartilhamento direto de arquivos.');
       }
     } catch (erro) {
       if ((erro as Error).name === 'AbortError') {
