@@ -1,53 +1,57 @@
 import { useState } from 'react';
 
 export default function App() {
-  const [status, setStatus] = useState('Aguardando teste...');
+  const [status, setStatus] = useState('Selecione um PDF para testar o upload no R2.');
+  const [loading, setLoading] = useState(false);
 
-  const testarCompartilhamento = async () => {
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setLoading(true);
+    const inicio = performance.now();
+    setStatus(`Pedindo URL assinada para "${file.name}" (${(file.size / 1024 / 1024).toFixed(2)} MB)...`);
+
     try {
-      const conteudo = 'Teste de exportacao LexFlow - Sprint 0 (Spike 7.5)';
-      const arquivo = new File([conteudo], 'teste-lexflow.txt', {
-        type: 'text/plain',
+      const res = await fetch('/api/r2-presign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, contentType: file.type }),
       });
 
-      if (navigator.canShare && navigator.canShare({ files: [arquivo] })) {
-        await navigator.share({
-          files: [arquivo],
-          title: 'Teste LexFlow',
-          text: 'Validando Web Share API no Android',
-        });
-        setStatus('APROVADO: Menu de compartilhamento aberto com sucesso!');
-      } else {
-        setStatus('RESSALVA: Este navegador nao suporta compartilhamento direto de arquivos.');
-      }
-    } catch (erro) {
-      if ((erro as Error).name === 'AbortError') {
-        setStatus('APROVADO: Menu abriu e voce cancelou o envio.');
-      } else {
-        setStatus(`ERRO: ${(erro as Error).message}`);
-      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao gerar URL');
+
+      setStatus('Enviando arquivo direto do navegador para o Cloudflare R2...');
+
+      const uploadRes = await fetch(data.uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': file.type || 'application/pdf' },
+        body: file,
+      });
+
+      if (!uploadRes.ok) throw new Error(`Falha no R2: Status ${uploadRes.status}`);
+
+      const tempo = ((performance.now() - inicio) / 1000).toFixed(2);
+      setStatus(`APROVADO: Upload concluído em ${tempo}s! Arquivo salvo em: ${data.key}`);
+    } catch (err: any) {
+      setStatus(`ERRO: ${err.message}`);
+    } finally {
+      setLoading(false);
     }
   };
 
   return (
-    <main style={{ padding: '2rem', fontFamily: 'sans-serif', maxWidth: '500px' }}>
-      <h1>LexFlow — Spike 7.5</h1>
-      <p>Teste de compartilhamento nativo no celular (Web Share API).</p>
-      <button
-        onClick={testarCompartilhamento}
-        style={{
-          padding: '12px 20px',
-          fontSize: '16px',
-          backgroundColor: '#111',
-          color: '#fff',
-          border: 'none',
-          borderRadius: '8px',
-          cursor: 'pointer',
-          marginTop: '1rem',
-        }}
-      >
-        Testar Compartilhamento (Android)
-      </button>
+    <main style={{ padding: '2rem', fontFamily: 'sans-serif', maxWidth: '550px' }}>
+      <h1>LexFlow — Spike 7.8 (Upload R2)</h1>
+      <p>Teste de envio direto do navegador para o Cloudflare R2 (URL pré-assinada).</p>
+      <input
+        type="file"
+        accept="application/pdf"
+        onChange={handleUpload}
+        disabled={loading}
+        style={{ marginTop: '1rem', display: 'block' }}
+      />
       <p style={{ marginTop: '1.5rem', fontWeight: 'bold' }}>{status}</p>
     </main>
   );
