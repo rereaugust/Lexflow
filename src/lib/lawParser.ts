@@ -23,7 +23,7 @@ export interface LawNode {
 export interface ArticleIndexEntry {
   id: string
   label: string
-  number: number
+  number: string
   line: number
   path: string[]
   paragraphCount: number
@@ -81,12 +81,35 @@ const ROMAN_VALUES: Record<string, number> = {
 
 const STRUCTURE_PATTERN =
   /^(T[ÍI]TULO|CAP[ÍI]TULO|SE[CÇ][ÃA]O|SUBSE[CÇ][ÃA]O)\s+([IVXLCDM]+|\d+)\s*(?:[-–—:]\s*)?(.*)$/i
-const ARTICLE_PATTERN = /^art(?:igo)?\.?\s*(\d+)\.?(?:[º°o])?\s*[-–—.]?\s*(.*)$/i
+const ARTICLE_PATTERN =
+  /^art(?:igo)?\.?\s*(\d+)\s*\.?\s*(?:[º°o])?\s*(?:-\s*([a-z]+))?\s*\.?\s*[-–—]?\s*(.*)$/i
 const PARAGRAPH_PATTERN =
-  /^(?:§\s*(\d+)\.?(?:[º°o])?|par[áa]grafo\s+[úu]nico)\s*[-–—.:]?\s*(.*)$/i
+  /^(?:§\s*(\d+)\s*\.?\s*(?:[º°o])?\s*(?:-\s*([a-z]+))?|par[áa]grafo\s+[úu]nico)\s*[-–—.:]?\s*(.*)$/i
 const INCISO_PATTERN = /^([IVXLCDM]{1,9})\s*[-–—.)]\s*(.*)$/
 const ALINEA_PATTERN = /^([a-z])\s*[.)\-–—]\s*(.*)$/
 const HEADING_MAX_LENGTH = 160
+const INVISIBLE_PATTERN =
+  /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]/g
+
+export function sanitizeLawText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(INVISIBLE_PATTERN, '')
+    .replace(/(\p{L})-\n[ \t]*(?=\p{L})/gu, '$1-')
+}
+
+function formatOrdinalIndicator(number: string): string {
+  return /^[1-9]$/.test(number) ? `${number}º` : number
+}
+
+function formatArticleLabel(number: string): string {
+  return `Art. ${formatOrdinalIndicator(number)}`
+}
+
+function formatParagraphLabel(number: string, suffix?: string): string {
+  const base = `§ ${formatOrdinalIndicator(number)}`
+  return suffix ? `${base}-${suffix.toUpperCase()}` : base
+}
 
 function normalizeLine(value: string): string {
   return value
@@ -213,7 +236,7 @@ export function parseLaw(
   raw: string,
   options: ParseLawOptions = {},
 ): ParsedLaw {
-  const lines = raw.replace(/\r\n?/g, '\n').split('\n')
+  const lines = sanitizeLawText(raw).split('\n')
   const root: LawNode[] = []
   const preamble: string[] = []
   const articleRecords: ArticleRecord[] = []
@@ -364,18 +387,22 @@ export function parseLaw(
     }
 
     if (articleMatch) {
-      const articleNumber = Number.parseInt(articleMatch[1], 10)
+      const digits = articleMatch[1]
+      const suffix = articleMatch[2]
+      const articleNumber = suffix
+        ? `${digits}-${suffix.toUpperCase()}`
+        : digits
       const parent = deepestStructure()
       const id = uniqueId(
-        `${parent?.id ?? 'root'}-art-${articleNumber.toString()}`,
+        `${parent?.id ?? 'root'}-art-${articleNumber.toLowerCase()}`,
       )
       const node: LawNode = {
         id,
         kind: 'article',
-        label: `Art. ${articleNumber}º`,
-        number: articleNumber.toString(),
+        label: formatArticleLabel(articleNumber),
+        number: articleNumber,
         heading: null,
-        text: articleMatch[2].trim(),
+        text: articleMatch[3].trim(),
         line: lineNumber,
         children: [],
       }
@@ -405,20 +432,27 @@ export function parseLaw(
     if (paragraphMatch) {
       const parent = currentArticle ?? deepestStructure()
       const paragraphNumber = paragraphMatch[1]
+      const paragraphSuffix = paragraphMatch[2]
       const isUnico = paragraphNumber === undefined
-      const label = isUnico ? 'Parágrafo único' : `§ ${paragraphNumber}º`
+      const paragraphKey =
+        isUnico || !paragraphSuffix
+          ? paragraphNumber
+          : `${paragraphNumber}-${paragraphSuffix.toUpperCase()}`
+      const label = isUnico
+        ? 'Parágrafo único'
+        : formatParagraphLabel(paragraphNumber, paragraphSuffix)
       const id = uniqueId(
         `${parent?.id ?? 'root'}-${
-          isUnico ? 'par-unico' : `par-${paragraphNumber}`
+          isUnico ? 'par-unico' : `par-${paragraphKey?.toLowerCase()}`
         }`,
       )
       const node: LawNode = {
         id,
         kind: 'paragraph',
         label,
-        number: isUnico ? 'unico' : paragraphNumber,
+        number: isUnico ? 'unico' : (paragraphKey ?? paragraphNumber),
         heading: null,
-        text: paragraphMatch[2].trim(),
+        text: paragraphMatch[3].trim(),
         line: lineNumber,
         children: [],
       }
@@ -572,7 +606,7 @@ export function findNodeById(parsed: ParsedLaw, id: string): LawNode | null {
 
 export function findArticleByNumber(
   parsed: ParsedLaw,
-  number: number,
+  number: string,
 ): ArticleIndexEntry | null {
   return parsed.articles.find((article) => article.number === number) ?? null
 }
@@ -741,26 +775,37 @@ III - contribuição de melhoria, decorrente de obras públicas.
 
 § 1º Sempre que possível, os impostos terão caráter pessoal e serão graduados segundo a capacidade econômica do contribuinte, facultado à administração tributária, especialmente para conferir efetividade a esses objetivos, identificar, respeitados os direitos individuais e nos termos da lei, o patrimônio, os rendimentos e as atividades econômicas do contribuinte.
 § 2º As taxas não poderão ter base de cálculo própria de impostos.
-
-Art. 146. Cabe à lei complementar:
-I - dispor sobre conflitos de competência, em matéria tributária, entre a União, os Estados, o Distrito Federal e os Municípios;
-II - regular as limitações constitucionais ao poder de tributar;
-III - estabelecer normas gerais em matéria de legislação tributária, especialmente sobre:
-a) definição de tributos e de suas espécies, bem como, em relação aos impostos discriminados nesta Constituição, a dos respectivos fatos geradores, bases de cálculo e contribuintes;
-b) obrigação, lançamento, crédito, prescrição e decadência tributários;
-c) adequado tratamento tributário ao ato cooperativo praticado pelas sociedades cooperativas.
-
-Art. 147. Competem à União, em Território Federal, os impostos estaduais e, se o Território não for dividido em Municípios, cumulativamente, os impostos municipais; ao Distrito Federal cabem os impostos municipais.
-
-Art. 148. A União, mediante lei complementar, poderá instituir empréstimos compulsórios:
-I - para atender a despesas extraordinárias, decorrentes de calamidade pública, de guerra externa ou sua iminência;
-II - no caso de investimento público de caráter urgente e de relevante interesse nacional, observado o disposto no art. 150, III, b.
-
-Parágrafo único. A aplicação dos recursos provenientes de empréstimo compulsório será vinculada à despesa que fundamentou sua instituição.
+§ 3º O Sistema Tributário Nacional deve observar os princípios da simplicidade, da transparência, da justiça tributária, da cooperação e da defesa do meio ambiente.
+§ 4º As alterações na legislação tributária buscarão atenuar efeitos regressivos.
 
 Art. 149. Compete exclusivamente à União instituir contribuições sociais, de intervenção no domínio econômico e de interesse das categorias profissionais ou econômicas, como instrumento de sua atuação nas respectivas áreas, observado o disposto nos arts. 146, III, e 150, I e III, e sem prejuízo do previsto no art. 195, § 6º, relativamente às contribuições a que alude o dispositivo.
+§ 1º A União, os Estados, o Distrito Federal e os Municípios instituirão, por meio de lei, contribuições para custeio de regime próprio de previdência social, cobradas dos servidores ativos, dos aposentados e dos pensionistas, que poderão ter alíquotas progressivas de acordo com o valor da base de contribuição ou dos proventos de aposentadoria e de pensões.
+§ 1º-A. Quando houver deficit atuarial, a contribuição ordinária dos aposentados e pensionistas poderá incidir sobre o valor dos proventos de aposentadoria e de pensões que supere o salário-mínimo.
+§ 1º-B. Demonstrada a insuficiência da medida prevista no § 1º-A para equacionar o deficit atuarial, é facultada a instituição de contribuição extraordinária, no âmbito da União, dos servidores públicos ativos, dos aposentados e dos pensionistas.
+§ 1º-C. A contribuição extraordinária de que trata o § 1º-B deverá ser instituída simultaneamente com outras medidas para equacionamento do deficit e vigorará por período determinado, contado da data de sua instituição.
+§ 2º As contribuições sociais e de intervenção no domínio econômico de que trata o caput deste artigo:
+I - não incidirão sobre as receitas decorrentes de exportação;
+II - incidirão também sobre a importação de produtos estrangeiros ou serviços;
+III - poderão ter alíquotas:
+a) ad valorem, tendo por base o faturamento, a receita bruta ou o valor da operação e, no caso de importação, o valor aduaneiro;
+b) específica, tendo por base a unidade de medida adotada.
+§ 3º A pessoa natural destinatária das operações de importação poderá ser equiparada a pessoa jurídica, na forma da lei.
+§ 4º A lei definirá as hipóteses em que as contribuições incidirão uma única vez.
 
-Parágrafo único. Os Estados, o Distrito Federal e os Municípios poderão instituir contribuição, cobrada de seus servidores, para o custeio, em benefício destes, de sistemas de previdência e assistência social.
+Art. 149-A. Os Municípios e o Distrito Federal poderão instituir contribuição, na forma das respectivas leis, para o custeio, a expansão e a melhoria do serviço de iluminação pública e de sistemas de monitoramento para segurança e preservação de logradouros públicos, observado o disposto no art. 150, I e III.
+Parágrafo único. É facultada a cobrança da contribuição a que se refere o caput, na fatura de consumo de energia elétrica.
+
+Art. 149-B. Os tributos previstos nos arts. 156-A e 195, V, observarão as mesmas regras em relação a:
+I - fatos geradores, bases de cálculo, hipóteses de não incidência e sujeitos passivos;
+II - imunidades;
+III - regimes específicos, diferenciados ou favorecidos de tributação;
+IV - regras de não cumulatividade e de creditamento.
+Parágrafo único. Os tributos de que trata o caput observarão as imunidades previstas no art. 150, VI, não se aplicando a ambos os tributos o disposto no art. 195, § 7º.
+
+Art. 149-C. O produto da arrecadação do imposto previsto no art. 156-A e da contribuição prevista no art. 195, V, incidentes sobre operações contratadas pela administração pública direta, por autarquias e por fundações públicas, inclusive suas importações, será integralmente destinado ao ente federativo contratante, mediante redução a zero das alíquotas do imposto e da contribuição devidos aos demais entes e equivalente elevação da alíquota do tributo devido ao ente contratante.
+§ 1º As operações de que trata o caput poderão ter alíquotas reduzidas de modo uniforme, nos termos de lei complementar.
+§ 2º Lei complementar poderá prever hipóteses em que não se aplicará o disposto no caput e no § 1º.
+§ 3º Nas importações efetuadas pela administração pública direta, por autarquias e por fundações públicas, o disposto no art. 150, VI, "a", será implementado na forma do disposto no caput e no § 1º, assegurada a igualdade de tratamento em relação às aquisições internas.
 
 SEÇÃO II
 DAS LIMITAÇÕES DO PODER DE TRIBUTAR
@@ -771,17 +816,20 @@ II - instituir tratamento desigual entre contribuintes que se encontrem em situa
 III - cobrar tributos:
 a) em relação a fatos geradores ocorridos antes do início da vigência da lei que os houver instituído ou aumentado;
 b) no mesmo exercício financeiro em que haja sido publicada a lei que os instituiu ou aumentou;
+c) antes de decorridos noventa dias da data em que haja sido publicada a lei que os instituiu ou aumentou, observado o disposto na alínea b;
 IV - utilizar tributo com efeito de confisco;
-V - estabelecer limitações ao tráfego de pessoas ou bens por meio de tributos interestaduais ou intermunicipais, ressalvada a cobrança de pedágio pela utilização de vias conservadas pelo poder público;
+V - estabelecer limitações ao tráfego de pessoas ou bens, por meio de tributos interestaduais ou intermunicipais, ressalvada a cobrança de pedágio pela utilização de vias conservadas pelo Poder Público;
 VI - instituir impostos sobre:
 a) patrimônio, renda ou serviços, uns dos outros;
-b) templos de qualquer culto;
+b) entidades religiosas e templos de qualquer culto, inclusive suas organizações assistenciais e beneficentes;
 c) patrimônio, renda ou serviços dos partidos políticos, inclusive suas fundações, das entidades sindicais dos trabalhadores, das instituições de educação e de assistência social, sem fins lucrativos, atendidos os requisitos da lei;
 d) livros, jornais, periódicos e o papel destinado a sua impressão.
+e) fonogramas e videofonogramas musicais produzidos no Brasil contendo obras musicais ou literomusicais de autores brasileiros e/ou obras em geral interpretadas por artistas brasileiros bem como os suportes materiais ou arquivos digitais que os contenham, salvo na etapa de replicação industrial de mídias ópticas de leitura a laser.
 
-§ 1º A vedação do inciso III, b, não se aplica aos impostos previstos nos arts. 153, I, II, IV e V, e 154, II.
-§ 2º A vedação do inciso VI, a, é extensiva às autarquias e às fundações instituídas e mantidas pelo Poder Público, no que se refere ao patrimônio, à renda e aos serviços vinculados a suas finalidades essenciais ou às delas decorrentes.
-§ 3º As vedações do inciso VI, a, e do parágrafo anterior não se aplicam ao patrimônio, à renda e aos serviços relacionados com exploração de atividades econômicas regidas pelas normas aplicáveis a empreendimentos privados, ou em que haja contraprestação ou pagamento de preços ou tarifas pelo usuário, nem exoneram o promitente comprador da obrigação de pagar imposto relativamente ao bem imóvel.
-§ 4º As vedações expressas no inciso VI, alíneas b e c, compreendem somente o patrimônio, a renda e os serviços relacionados com as finalidades essenciais das entidades nelas mencionadas.
+§ 1º A vedação do inciso III, b, não se aplica aos tributos previstos nos arts. 148, I, 153, I, II, IV e V; e 154, II; e a vedação do inciso III, c, não se aplica aos tributos previstos nos arts. 148, I, 153, I, II, III e V; e 154, II, nem à fixação da base de cálculo dos impostos previstos nos arts. 155, III, e 156, I.
+§ 2º A vedação do inciso VI, "a", é extensiva às autarquias e às fundações instituídas e mantidas pelo poder público e à empresa pública prestadora de serviço postal, no que se refere ao patrimônio, à renda e aos serviços vinculados a suas finalidades essenciais ou às delas decorrentes.
+§ 3º As vedações do inciso VI, "a", e do parágrafo anterior não se aplicam ao patrimônio, à renda e aos serviços, relacionados com exploração de atividades econômicas regidas pelas normas aplicáveis a empreendimentos privados, ou em que haja contraprestação ou pagamento de preços ou tarifas pelo usuário, nem exonera o promitente comprador da obrigação de pagar imposto relativamente ao bem imóvel.
+§ 4º As vedações expressas no inciso VI, alíneas "b" e "c", compreendem somente o patrimônio, a renda e os serviços, relacionados com as finalidades essenciais das entidades nelas mencionadas.
 § 5º A lei determinará medidas para que os consumidores sejam esclarecidos acerca dos impostos que incidam sobre mercadorias e serviços.
-§ 6º Qualquer anistia ou remissão que envolva matéria tributária ou previdenciária só poderá ser concedida através de lei específica, federal, estadual ou municipal.`
+§ 6º Qualquer subsídio ou isenção, redução de base de cálculo, concessão de crédito presumido, anistia ou remissão, relativos a impostos, taxas ou contribuições, só poderá ser concedido mediante lei específica, federal, estadual ou municipal, que regule exclusivamente as matérias acima enumeradas ou o correspondente tributo ou contribuição, sem prejuízo do disposto no art. 155, § 2.º, XII, g.
+§ 7º A lei poderá atribuir a sujeito passivo de obrigação tributária a condição de responsável pelo pagamento de imposto ou contribuição, cujo fato gerador deva ocorrer posteriormente, assegurada a imediata e preferencial restituição da quantia paga, caso não se realize o fato gerador presumido.`
