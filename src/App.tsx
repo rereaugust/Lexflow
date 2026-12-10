@@ -1,391 +1,177 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { ChangeEvent, DragEvent } from 'react'
-import {
-  GlobalWorkerOptions,
-  InvalidPDFException,
-  PasswordException,
-  getDocument,
-} from 'pdfjs-dist'
-import type {
-  PDFDocumentLoadingTask,
-  PDFPageProxy,
-} from 'pdfjs-dist'
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { useEffect, useMemo, useState } from 'react'
+import type { ChangeEvent } from 'react'
 import './App.css'
+import { downloadAbntDocx, downloadAbntPdf } from './lib/abntExport'
+import {
+  CF88_SAMPLE,
+  findNodeById,
+  parseLaw,
+} from './lib/lawParser'
+import type { ParsedLaw } from './lib/lawParser'
 
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+type TabId = 'parser' | 'export'
+type CopyStatus = 'idle' | 'copied' | 'error'
+type ExportPhase = 'idle' | 'docx' | 'pdf' | 'success' | 'error'
 
-type PageTextContent = Awaited<ReturnType<PDFPageProxy['getTextContent']>>
-
-const LOW_TEXT_THRESHOLD = 30
-const SCANNED_SHARE_THRESHOLD = 0.7
-const PREVIEW_FIRST_COUNT = 3
-const PREVIEW_LAST_COUNT = 2
-const PAGE_PANEL_ID = 'page-preview-panel'
-
-type Phase = 'idle' | 'working' | 'done' | 'error'
-
-interface PageResult {
-  pageNumber: number
-  text: string
-  charCount: number
-}
-
-interface ExtractionReport {
-  fileName: string
-  fileSizeBytes: number
-  totalPages: number
+interface ParseSnapshot {
+  parsed: ParsedLaw
   elapsedMs: number
-  pagesPerSecond: number
-  pages: PageResult[]
-  lowTextPages: number
-  lowTextShare: number
-  probablyScanned: boolean
 }
 
-interface ProgressState {
-  current: number
-  total: number
-  label: string
-}
-
-interface FriendlyError {
-  title: string
+interface ExportStatus {
+  phase: ExportPhase
   message: string
-  detail?: string
 }
 
-class ExtractionCancelled extends Error {}
+const STAT_ITEMS = [
+  ['Títulos', 'titles'],
+  ['Capítulos', 'chapters'],
+  ['Seções', 'sections'],
+  ['Subseções', 'subsections'],
+  ['Artigos', 'articles'],
+  ['Parágrafos', 'paragraphs'],
+  ['Incisos', 'incisos'],
+  ['Alíneas', 'alineas'],
+] as const
 
-const yieldQueue: Array<() => void> = []
-const yieldChannel = new MessageChannel()
-
-yieldChannel.port1.onmessage = () => {
-  yieldQueue.shift()?.()
-}
-
-function yieldToRenderer(): Promise<void> {
-  return new Promise((resolve) => {
-    yieldQueue.push(resolve)
-    yieldChannel.port2.postMessage(null)
-  })
-}
-
-function isPdfFile(file: File): boolean {
-  return file.type === 'application/pdf' || /\.pdf$/i.test(file.name)
-}
-
-function formatMegabytes(bytes: number): string {
-  const megabytes = bytes / (1024 * 1024)
-  return `${megabytes.toLocaleString('pt-BR', {
+function formatMilliseconds(value: number): string {
+  return `${value.toLocaleString('pt-BR', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  })} MB`
+  })} ms`
 }
 
-function formatSeconds(milliseconds: number): string {
-  const seconds = milliseconds / 1000
-  return `${seconds.toLocaleString('pt-BR', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })} s`
-}
-
-function formatRate(pagesPerSecond: number): string {
-  return pagesPerSecond.toLocaleString('pt-BR', {
-    minimumFractionDigits: 1,
-    maximumFractionDigits: 1,
-  })
-}
-
-function formatPercent(share: number): string {
-  return `${(share * 100).toLocaleString('pt-BR', {
-    maximumFractionDigits: 1,
-  })}%`
-}
-
-function buildPageText(items: PageTextContent['items']): string {
-  const lines: string[] = []
-  let currentLine = ''
-
-  for (const item of items) {
-    if (!('str' in item)) continue
-
-    const value = item.str
-    if (value) {
-      const needsSpace =
-        currentLine.length > 0 &&
-        !/\s$/.test(currentLine) &&
-        !/^\s/.test(value)
-      currentLine += needsSpace ? ` ${value}` : value
-    }
-
-    if (item.hasEOL) {
-      lines.push(currentLine)
-      currentLine = ''
-    }
-  }
-
-  if (currentLine) lines.push(currentLine)
-
-  return lines
-    .join('\n')
-    .replace(/[ \t]+$/gm, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-}
-
-function getPreviewPageNumbers(totalPages: number): number[] {
-  const pages = new Set<number>()
-
-  for (let page = 1; page <= Math.min(PREVIEW_FIRST_COUNT, totalPages); page += 1) {
-    pages.add(page)
-  }
-  for (let page = Math.max(1, totalPages - PREVIEW_LAST_COUNT + 1); page <= totalPages; page += 1) {
-    pages.add(page)
-  }
-
-  return [...pages].sort((a, b) => a - b)
-}
-
-function describeError(error: unknown): FriendlyError {
-  if (error instanceof PasswordException) {
-    return {
-      title: 'PDF protegido por senha',
-      message:
-        'Este arquivo exige senha para abrir. Remova a proteção no leitor de origem e tente novamente.',
-    }
-  }
-
-  if (error instanceof InvalidPDFException) {
-    return {
-      title: 'PDF inválido ou corrompido',
-      message:
-        'Não foi possível interpretar o arquivo como PDF. Confira se o download terminou e tente outro arquivo.',
-    }
-  }
-
-  const detail =
-    error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-
-  return {
-    title: 'Falha ao extrair o PDF',
-    message:
-      'Ocorreu um erro inesperado durante a leitura. Tente novamente com outro arquivo.',
-    detail,
-  }
+function downloadTextFile(content: string, fileName: string, type: string): void {
+  const blob = new Blob([content], { type })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = fileName
+  anchor.rel = 'noopener'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function App() {
-  const [phase, setPhase] = useState<Phase>('idle')
-  const [report, setReport] = useState<ExtractionReport | null>(null)
-  const [progress, setProgress] = useState<ProgressState>({
-    current: 0,
-    total: 0,
-    label: '',
+  const [tab, setTab] = useState<TabId>('parser')
+  const [rawText, setRawText] = useState(CF88_SAMPLE)
+  const [snapshot, setSnapshot] = useState<ParseSnapshot>(() => {
+    const startedAt = performance.now()
+    const parsed = parseLaw(CF88_SAMPLE)
+    return { parsed, elapsedMs: performance.now() - startedAt }
   })
-  const [error, setError] = useState<FriendlyError | null>(null)
-  const [activeFile, setActiveFile] = useState<File | null>(null)
-  const [selectedPage, setSelectedPage] = useState<number | null>(null)
-  const [isDragging, setIsDragging] = useState(false)
+  const [selectedArticleId, setSelectedArticleId] = useState('all')
+  const [copyStatus, setCopyStatus] = useState<CopyStatus>('idle')
+  const [exportStatus, setExportStatus] = useState<ExportStatus>({
+    phase: 'idle',
+    message: '',
+  })
 
-  const inputRef = useRef<HTMLInputElement>(null)
-  const runIdRef = useRef(0)
-  const loadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null)
-
-  const isWorking = phase === 'working'
+  const parsed = snapshot.parsed
 
   useEffect(() => {
-    return () => {
-      runIdRef.current += 1
-      const task = loadingTaskRef.current
-      loadingTaskRef.current = null
-      if (task) void task.destroy().catch(() => undefined)
-    }
-  }, [])
+    if (copyStatus === 'idle') return
+    const timer = window.setTimeout(() => setCopyStatus('idle'), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copyStatus])
 
-  const previewPages = useMemo(
-    () => (report ? getPreviewPageNumbers(report.totalPages) : []),
-    [report],
+  const selectedArticle = useMemo(
+    () =>
+      parsed.articles.find((article) => article.id === selectedArticleId) ??
+      null,
+    [parsed, selectedArticleId],
   )
 
-  const selectedPageData = useMemo(() => {
-    if (!report || selectedPage === null) return null
-    return report.pages[selectedPage - 1] ?? null
-  }, [report, selectedPage])
+  const jsonView = useMemo(() => {
+    if (!selectedArticle) return JSON.stringify(parsed, null, 2)
 
-  async function extractPdf(file: File): Promise<void> {
-    const runId = runIdRef.current + 1
-    runIdRef.current = runId
+    return JSON.stringify(
+      {
+        path: selectedArticle.path,
+        article: findNodeById(parsed, selectedArticle.id),
+      },
+      null,
+      2,
+    )
+  }, [parsed, selectedArticle])
 
-    setPhase('working')
-    setReport(null)
-    setError(null)
-    setSelectedPage(null)
-    setActiveFile(file)
-    setProgress({ current: 0, total: 0, label: 'Lendo arquivo local…' })
+  const exportBusy =
+    exportStatus.phase === 'docx' || exportStatus.phase === 'pdf'
 
+  function analyze(text: string): void {
     const startedAt = performance.now()
-    let loadingTask: PDFDocumentLoadingTask | null = null
+    const nextParsed = parseLaw(text)
+    setSnapshot({
+      parsed: nextParsed,
+      elapsedMs: performance.now() - startedAt,
+    })
+    setSelectedArticleId('all')
+    setCopyStatus('idle')
+    setExportStatus({ phase: 'idle', message: '' })
+  }
+
+  function handleLoadSample(): void {
+    setRawText(CF88_SAMPLE)
+    analyze(CF88_SAMPLE)
+  }
+
+  function handleClear(): void {
+    setRawText('')
+    analyze('')
+  }
+
+  function handleArticleChange(event: ChangeEvent<HTMLSelectElement>): void {
+    setSelectedArticleId(event.currentTarget.value)
+    setCopyStatus('idle')
+  }
+
+  async function handleCopyJson(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(jsonView)
+      setCopyStatus('copied')
+    } catch {
+      setCopyStatus('error')
+    }
+  }
+
+  function handleDownloadJson(): void {
+    const fileName = selectedArticle
+      ? `lexflow-${selectedArticle.id}.json`
+      : 'lexflow-texto-estruturado.json'
+    downloadTextFile(jsonView, fileName, 'application/json;charset=utf-8')
+  }
+
+  async function handleExport(format: 'docx' | 'pdf'): Promise<void> {
+    setExportStatus({
+      phase: format,
+      message:
+        format === 'docx'
+          ? 'Gerando o arquivo .docx editável…'
+          : 'Compilando o arquivo .pdf com pdfmake…',
+    })
 
     try {
-      const buffer = await file.arrayBuffer()
-      if (runId !== runIdRef.current) throw new ExtractionCancelled()
+      const fileName =
+        format === 'docx'
+          ? await downloadAbntDocx(parsed)
+          : await downloadAbntPdf(parsed)
 
-      loadingTask = getDocument({
-        data: new Uint8Array(buffer),
-        useSystemFonts: true,
+      setExportStatus({
+        phase: 'success',
+        message: `${fileName} foi gerado e enviado para a pasta de downloads.`,
       })
-      loadingTaskRef.current = loadingTask
-
-      const pdf = await loadingTask.promise
-      if (runId !== runIdRef.current) throw new ExtractionCancelled()
-
-      const totalPages = pdf.numPages
-      const pages: PageResult[] = []
-
-      setProgress({
-        current: 0,
-        total: totalPages,
-        label: 'Documento aberto. Iniciando extração…',
-      })
-
-      for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
-        if (runId !== runIdRef.current) throw new ExtractionCancelled()
-
-        const page = await pdf.getPage(pageNumber)
-        const content = await page.getTextContent()
-        const text = buildPageText(content.items)
-
-        pages.push({ pageNumber, text, charCount: text.length })
-        page.cleanup()
-
-        if (runId !== runIdRef.current) throw new ExtractionCancelled()
-
-        setProgress({
-          current: pageNumber,
-          total: totalPages,
-          label:
-            pageNumber === totalPages
-              ? 'Finalizando processamento…'
-              : `Extraindo página ${pageNumber + 1} de ${totalPages}…`,
-        })
-        await yieldToRenderer()
-      }
-
-      if (runId !== runIdRef.current) throw new ExtractionCancelled()
-
-      const elapsedMs = performance.now() - startedAt
-      const lowTextPages = pages.filter(
-        (page) => page.charCount < LOW_TEXT_THRESHOLD,
-      ).length
-      const lowTextShare = totalPages > 0 ? lowTextPages / totalPages : 0
-      const elapsedSeconds = Math.max(elapsedMs / 1000, 0.001)
-
-      const nextReport: ExtractionReport = {
-        fileName: file.name,
-        fileSizeBytes: file.size,
-        totalPages,
-        elapsedMs,
-        pagesPerSecond: totalPages / elapsedSeconds,
-        pages,
-        lowTextPages,
-        lowTextShare,
-        probablyScanned: lowTextShare > SCANNED_SHARE_THRESHOLD,
-      }
-
-      setReport(nextReport)
-      setSelectedPage(getPreviewPageNumbers(totalPages)[0] ?? 1)
-      setActiveFile(null)
-      setProgress({ current: totalPages, total: totalPages, label: 'Concluído' })
-      setPhase('done')
     } catch (caught) {
-      if (runId !== runIdRef.current || caught instanceof ExtractionCancelled) {
-        return
-      }
-      setError(describeError(caught))
-      setActiveFile(null)
-      setProgress({ current: 0, total: 0, label: '' })
-      setPhase('error')
-    } finally {
-      if (loadingTaskRef.current === loadingTask) {
-        loadingTaskRef.current = null
-      }
-      if (loadingTask) {
-        try {
-          await loadingTask.destroy()
-        } catch {
-          // O worker já pode ter sido encerrado pelo cancelamento.
-        }
-      }
-    }
-  }
-
-  function handleSelectedFile(file: File): void {
-    if (isWorking) return
-
-    if (!isPdfFile(file)) {
-      setReport(null)
-      setSelectedPage(null)
-      setError({
-        title: 'Formato não suportado',
+      setExportStatus({
+        phase: 'error',
         message:
-          'Selecione um arquivo com extensão .pdf. O Spike 7.3 analisa apenas PDFs.',
+          caught instanceof Error
+            ? caught.message
+            : 'Não foi possível gerar o arquivo. Tente novamente.',
       })
-      setPhase('error')
-      return
     }
-
-    void extractPdf(file)
   }
-
-  function handleInputChange(event: ChangeEvent<HTMLInputElement>): void {
-    const file = event.currentTarget.files?.[0]
-    event.currentTarget.value = ''
-    if (file) handleSelectedFile(file)
-  }
-
-  function handleDragOver(event: DragEvent<HTMLDivElement>): void {
-    event.preventDefault()
-    if (!isWorking) setIsDragging(true)
-  }
-
-  function handleDragLeave(event: DragEvent<HTMLDivElement>): void {
-    event.preventDefault()
-    const nextTarget = event.relatedTarget
-    if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) {
-      return
-    }
-    setIsDragging(false)
-  }
-
-  function handleDrop(event: DragEvent<HTMLDivElement>): void {
-    event.preventDefault()
-    setIsDragging(false)
-    if (isWorking) return
-
-    const file = event.dataTransfer.files?.[0]
-    if (file) handleSelectedFile(file)
-  }
-
-  function handleCancel(): void {
-    runIdRef.current += 1
-    const task = loadingTaskRef.current
-    loadingTaskRef.current = null
-    if (task) void task.destroy().catch(() => undefined)
-
-    setActiveFile(null)
-    setProgress({ current: 0, total: 0, label: '' })
-    setPhase('idle')
-  }
-
-  const progressWidth =
-    progress.total > 0 ? (progress.current / progress.total) * 100 : 0
-  const selectedLineCount = selectedPageData
-    ? selectedPageData.text.length === 0
-      ? 0
-      : selectedPageData.text.split('\n').length
-    : 0
 
   return (
     <div className="app-shell">
@@ -396,296 +182,345 @@ function App() {
           </span>
           <div>
             <p className="brand__name">LexFlow</p>
-            <p className="brand__context">Diagnóstico de ingestão</p>
+            <p className="brand__context">Parser de leis &amp; exportação ABNT</p>
           </div>
         </div>
-        <span className="spike-badge">Spike 7.3</span>
+        <span className="spike-badge">Spikes 7.9b · 7.4</span>
       </header>
 
       <main>
         <section className="hero">
           <p className="eyebrow">Validação técnica · Sprint 0</p>
-          <h1>Extração de PDFs jurídicos no navegador</h1>
+          <h1>Da lei em texto puro ao documento ABNT</h1>
           <p className="hero__lead">
-            Selecione um PDF real para medir a extração página a página com
-            PDF.js. O arquivo permanece no seu dispositivo — nada é enviado para
-            servidores.
+            Estruture a Constituição Federal em uma árvore JSON navegável por
+            artigo e gere os mesmos dados em <strong>.docx</strong> editável ou{' '}
+            <strong>.pdf</strong> compilado. Todo o processamento acontece no
+            navegador.
           </p>
+        </section>
+
+        <div className="tabs" role="tablist" aria-label="Spikes disponíveis">
+          <button
+            type="button"
+            role="tab"
+            id="tab-parser"
+            aria-controls="panel-parser"
+            aria-selected={tab === 'parser'}
+            className={tab === 'parser' ? 'tab tab--active' : 'tab'}
+            onClick={() => setTab('parser')}
+          >
+            Parser CF/88
+            <span className="tab__tag">7.9b</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-export"
+            aria-controls="panel-export"
+            aria-selected={tab === 'export'}
+            className={tab === 'export' ? 'tab tab--active' : 'tab'}
+            onClick={() => setTab('export')}
+          >
+            Exportação ABNT
+            <span className="tab__tag">7.4</span>
+          </button>
+        </div>
+
+        <section
+          id="panel-parser"
+          role="tabpanel"
+          aria-labelledby="tab-parser"
+          hidden={tab !== 'parser'}
+          className="tab-panel"
+        >
+          <div className="parser-grid">
+            <section className="card input-card">
+              <div className="card__head">
+                <div>
+                  <p className="eyebrow">Entrada</p>
+                  <h2>Texto bruto da lei</h2>
+                  <p>
+                    Títulos, capítulos, seções, artigos, parágrafos, incisos e
+                    alíneas são reconhecidos por linhas.
+                  </p>
+                </div>
+              </div>
+
+              <label className="field-label" htmlFor="law-input">
+                Conteúdo para análise
+              </label>
+              <textarea
+                id="law-input"
+                className="law-input"
+                value={rawText}
+                onChange={(event) => setRawText(event.currentTarget.value)}
+                spellCheck={false}
+                rows={20}
+                placeholder="Cole aqui o texto de uma lei…"
+              />
+
+              <div className="input-card__actions">
+                <button
+                  type="button"
+                  className="button button--primary"
+                  onClick={() => analyze(rawText)}
+                >
+                  Analisar texto
+                </button>
+                <button
+                  type="button"
+                  className="button button--ghost"
+                  onClick={handleLoadSample}
+                >
+                  Carregar amostra CF/88
+                </button>
+                <button
+                  type="button"
+                  className="button button--ghost"
+                  onClick={handleClear}
+                >
+                  Limpar
+                </button>
+              </div>
+
+              <p className="input-card__hint">
+                A amostra traz os Arts. 1º a 5º e 145 a 150, com incisos e
+                alíneas reais. Um clique carrega e analisa.
+              </p>
+            </section>
+
+            <div className="results-column">
+              <section className="card stats-card">
+                <div className="card__head card__head--row">
+                  <div>
+                    <p className="eyebrow">Saída</p>
+                    <h2>Estrutura reconhecida</h2>
+                  </div>
+                  <span className="pill pill--ok">
+                    {parsed.stats.totalNodes.toLocaleString('pt-BR')} nós ·{' '}
+                    {formatMilliseconds(snapshot.elapsedMs)}
+                  </span>
+                </div>
+
+                <div className="stats-grid">
+                  {STAT_ITEMS.map(([label, key]) => (
+                    <div className="stat" key={key}>
+                      <span className="stat__label">{label}</span>
+                      <span className="stat__value">
+                        {parsed.stats[key].toLocaleString('pt-BR')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {parsed.warnings.length > 0 && (
+                <section className="alert alert--warning" role="alert">
+                  <span className="alert__icon" aria-hidden="true">
+                    !
+                  </span>
+                  <div>
+                    <h2>Avisos do parser</h2>
+                    <ul className="alert__list">
+                      {parsed.warnings.map((warning) => (
+                        <li key={warning}>{warning}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </section>
+              )}
+
+              <section className="card json-card">
+                <div className="card__head card__head--row">
+                  <div>
+                    <p className="eyebrow">Resultado</p>
+                    <h2>Árvore JSON</h2>
+                    <p>
+                      Selecione um artigo para inspecionar apenas o ramo dele, ou
+                      veja o documento inteiro.
+                    </p>
+                  </div>
+                  <span className="pill">
+                    {parsed.articles.length.toLocaleString('pt-BR')} artigos
+                  </span>
+                </div>
+
+                <div className="json-toolbar">
+                  <label className="field-label" htmlFor="article-select">
+                    Navegar por artigo
+                  </label>
+                  <select
+                    id="article-select"
+                    className="select"
+                    value={selectedArticleId}
+                    onChange={handleArticleChange}
+                    disabled={parsed.articles.length === 0}
+                  >
+                    <option value="all">Documento completo</option>
+                    {parsed.articles.map((article) => (
+                      <option key={article.id} value={article.id}>
+                        {article.label} · {article.incisoCount} incisos
+                      </option>
+                    ))}
+                  </select>
+                  <div className="json-actions">
+                    <button
+                      type="button"
+                      className="button button--ghost button--small"
+                      onClick={() => void handleCopyJson()}
+                    >
+                      {copyStatus === 'copied'
+                        ? 'Copiado'
+                        : copyStatus === 'error'
+                          ? 'Falha ao copiar'
+                          : 'Copiar JSON'}
+                    </button>
+                    <button
+                      type="button"
+                      className="button button--ghost button--small"
+                      onClick={handleDownloadJson}
+                    >
+                      Baixar .json
+                    </button>
+                  </div>
+                </div>
+
+                {selectedArticle && (
+                  <div className="article-summary">
+                    <div className="article-summary__title">
+                      <span className="pill pill--ok">{selectedArticle.label}</span>
+                      <span>{selectedArticle.path.join(' / ') || 'Sem estrutura superior'}</span>
+                    </div>
+                    <p>
+                      {selectedArticle.paragraphCount} parágrafos ·{' '}
+                      {selectedArticle.incisoCount} incisos ·{' '}
+                      {selectedArticle.alineaCount} alíneas · linha{' '}
+                      {selectedArticle.line}
+                    </p>
+                  </div>
+                )}
+
+                <pre className="json-view">{jsonView}</pre>
+              </section>
+            </div>
+          </div>
         </section>
 
         <section
-          className={[
-            'dropzone',
-            isDragging ? 'dropzone--active' : '',
-            isWorking ? 'dropzone--busy' : '',
-          ]
-            .filter(Boolean)
-            .join(' ')}
-          onDragEnter={handleDragOver}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
+          id="panel-export"
+          role="tabpanel"
+          aria-labelledby="tab-export"
+          hidden={tab !== 'export'}
+          className="tab-panel"
         >
-          <span className="dropzone__icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
-              <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-              <path d="M14 3v5h5" />
-              <path d="M12 12v5m0 0-2.2-2.2M12 17l2.2-2.2" />
-            </svg>
-          </span>
+          <div className="export-grid">
+            <section className="card export-card">
+              <div className="card__head">
+                <div>
+                  <p className="eyebrow">Documento de teste</p>
+                  <h2>Exportação ABNT</h2>
+                  <p>
+                    O último resultado analisado é convertido em dois arquivos
+                    reais, baixados diretamente pelo navegador.
+                  </p>
+                </div>
+              </div>
 
-          <h2>
-            {report ? 'Testar outro PDF' : 'Selecione um PDF do computador'}
-          </h2>
-          <p>
-            Acórdão, capítulo em duas colunas, lei, livro extenso ou PDF
-            escaneado.
-          </p>
+              <dl className="export-summary">
+                <div>
+                  <dt>Documento</dt>
+                  <dd>{parsed.title ?? 'Sem título identificado'}</dd>
+                </div>
+                <div>
+                  <dt>Artigos</dt>
+                  <dd>{parsed.articles.length.toLocaleString('pt-BR')}</dd>
+                </div>
+                <div>
+                  <dt>Nós estruturados</dt>
+                  <dd>{parsed.stats.totalNodes.toLocaleString('pt-BR')}</dd>
+                </div>
+              </dl>
 
-          <div className="dropzone__actions">
-            <button
-              type="button"
-              className="button button--primary"
-              onClick={() => inputRef.current?.click()}
-              disabled={isWorking}
-            >
-              Selecionar PDF
-            </button>
-            <input
-              ref={inputRef}
-              type="file"
-              accept="application/pdf,.pdf"
-              onChange={handleInputChange}
-              disabled={isWorking}
-              className="visually-hidden"
-              aria-label="Selecionar arquivo PDF"
-            />
+              <div className="export-actions">
+                <button
+                  type="button"
+                  className="button button--primary"
+                  onClick={() => void handleExport('docx')}
+                  disabled={exportBusy}
+                >
+                  {exportStatus.phase === 'docx'
+                    ? 'Gerando .docx…'
+                    : 'Baixar .docx editável'}
+                </button>
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  onClick={() => void handleExport('pdf')}
+                  disabled={exportBusy}
+                >
+                  {exportStatus.phase === 'pdf'
+                    ? 'Gerando .pdf…'
+                    : 'Baixar .pdf compilado'}
+                </button>
+              </div>
+
+              {exportStatus.phase !== 'idle' && (
+                <div
+                  className={
+                    exportStatus.phase === 'error'
+                      ? 'alert alert--error export-status'
+                      : exportStatus.phase === 'success'
+                        ? 'alert alert--success export-status'
+                        : 'export-status export-status--busy'
+                  }
+                  role={exportStatus.phase === 'error' ? 'alert' : 'status'}
+                  aria-live="polite"
+                >
+                  {exportStatus.phase === 'error' && (
+                    <span className="alert__icon" aria-hidden="true">
+                      !
+                    </span>
+                  )}
+                  <div>
+                    <h2>
+                      {exportStatus.phase === 'error'
+                        ? 'Falha na geração'
+                        : exportStatus.phase === 'success'
+                          ? 'Arquivo pronto'
+                          : 'Processando no navegador'}
+                    </h2>
+                    <p>{exportStatus.message}</p>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <aside className="card rules-card">
+              <p className="eyebrow">Regras aplicadas</p>
+              <h2>Checklist ABNT</h2>
+              <ul className="rules-list">
+                <li>Papel A4 com margens de 3 cm (superior/esquerda) e 2 cm (inferior/direita).</li>
+                <li>Times New Roman 12 pt com entrelinha de 1,5 e texto justificado.</li>
+                <li>Citação direta longa com recuo de 4 cm, fonte 10 pt e espaço simples.</li>
+                <li>Paginação no canto superior direito.</li>
+                <li>DOCX editável no Word e PDF compilado com pdfmake.</li>
+              </ul>
+
+              <div className="rules-note">
+                <strong>Como testar.</strong> Abra o .docx no Word e confira as
+                margens e a régua. No PDF, valide a citação longa e a paginação.
+                A exportação usa o último texto analisado na aba Parser.
+              </div>
+            </aside>
           </div>
-
-          <p className="dropzone__hint">ou arraste e solte o arquivo aqui</p>
         </section>
 
-        {isWorking && (
-          <section className="progress-card" aria-live="polite">
-            <div className="progress-card__head">
-              <div className="progress-card__file">
-                <p className="eyebrow">Extraindo</p>
-                <h2 title={activeFile?.name}>{activeFile?.name}</h2>
-                <p>{activeFile ? formatMegabytes(activeFile.size) : ''}</p>
-              </div>
-              <button
-                type="button"
-                className="button button--ghost"
-                onClick={handleCancel}
-              >
-                Cancelar
-              </button>
-            </div>
-
-            <div
-              className={[
-                'progress',
-                progress.total === 0 ? 'progress--indeterminate' : '',
-              ]
-                .filter(Boolean)
-                .join(' ')}
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={progress.total || undefined}
-              aria-valuenow={progress.total > 0 ? progress.current : undefined}
-              aria-label="Progresso da extração"
-            >
-              <div
-                className="progress__bar"
-                style={
-                  progress.total > 0 ? { width: `${progressWidth}%` } : undefined
-                }
-              />
-            </div>
-
-            <div className="progress-card__meta">
-              <span>{progress.label}</span>
-              {progress.total > 0 && (
-                <span>
-                  {progress.current.toLocaleString('pt-BR')} /{' '}
-                  {progress.total.toLocaleString('pt-BR')} páginas
-                </span>
-              )}
-            </div>
-          </section>
-        )}
-
-        {phase === 'error' && error && (
-          <section className="alert alert--error" role="alert">
-            <span className="alert__icon" aria-hidden="true">
-              !
-            </span>
-            <div>
-              <h2>{error.title}</h2>
-              <p>{error.message}</p>
-              {error.detail && (
-                <details className="alert__details">
-                  <summary>Detalhe técnico</summary>
-                  <code>{error.detail}</code>
-                </details>
-              )}
-            </div>
-          </section>
-        )}
-
-        {phase === 'done' && report && (
-          <div className="results">
-            <div className="results__head">
-              <h2>Resultado da extração</h2>
-              <span
-                className={
-                  report.probablyScanned ? 'pill pill--warning' : 'pill pill--ok'
-                }
-              >
-                {report.probablyScanned ? 'Requer OCR' : 'PDF nativo'}
-              </span>
-            </div>
-
-            <section className="metrics" aria-label="Resumo da extração">
-              <article className="metric">
-                <span className="metric__label">Arquivo</span>
-                <span
-                  className="metric__value metric__value--file"
-                  title={report.fileName}
-                >
-                  {report.fileName}
-                </span>
-              </article>
-              <article className="metric">
-                <span className="metric__label">Tamanho</span>
-                <span className="metric__value">
-                  {formatMegabytes(report.fileSizeBytes)}
-                </span>
-              </article>
-              <article className="metric">
-                <span className="metric__label">Páginas</span>
-                <span className="metric__value">
-                  {report.totalPages.toLocaleString('pt-BR')}
-                </span>
-              </article>
-              <article className="metric">
-                <span className="metric__label">Tempo total</span>
-                <span className="metric__value">
-                  {formatSeconds(report.elapsedMs)}
-                </span>
-              </article>
-              <article className="metric">
-                <span className="metric__label">Velocidade média</span>
-                <span className="metric__value">
-                  {formatRate(report.pagesPerSecond)} páginas/s
-                </span>
-              </article>
-            </section>
-
-            {report.probablyScanned ? (
-              <section className="alert alert--warning" role="alert">
-                <span className="alert__icon" aria-hidden="true">
-                  !
-                </span>
-                <div>
-                  <h2>Possível PDF escaneado — precisa de OCR</h2>
-                  <p>
-                    {report.lowTextPages.toLocaleString('pt-BR')} de{' '}
-                    {report.totalPages.toLocaleString('pt-BR')} páginas (
-                    {formatPercent(report.lowTextShare)}) têm menos de{' '}
-                    {LOW_TEXT_THRESHOLD} caracteres extraídos. O texto nativo é
-                    insuficiente: este arquivo deve entrar na futura fila de OCR
-                    antes da indexação.
-                  </p>
-                </div>
-              </section>
-            ) : (
-              <section className="alert alert--success">
-                <span className="alert__icon" aria-hidden="true">
-                  ✓
-                </span>
-                <div>
-                  <h2>Texto nativo extraído</h2>
-                  <p>
-                    {formatPercent(1 - report.lowTextShare)} das páginas têm
-                    conteúdo textual suficiente. Confira a amostra abaixo para
-                    validar quebras de linha, colunas e cabeçalhos.
-                  </p>
-                </div>
-              </section>
-            )}
-
-            <section className="preview-card">
-              <div className="preview-card__head">
-                <div>
-                  <h2>Amostra de texto extraído</h2>
-                  <p>
-                    Primeiras {PREVIEW_FIRST_COUNT} e últimas {PREVIEW_LAST_COUNT}{' '}
-                    páginas, com quebras de linha preservadas.
-                  </p>
-                </div>
-              </div>
-
-              <div className="page-tabs" role="tablist" aria-label="Páginas da amostra">
-                {previewPages.map((pageNumber) => (
-                  <button
-                    key={pageNumber}
-                    type="button"
-                    role="tab"
-                    aria-selected={selectedPage === pageNumber}
-                    aria-controls={PAGE_PANEL_ID}
-                    className="page-tab"
-                    onClick={() => setSelectedPage(pageNumber)}
-                  >
-                    p. {pageNumber.toLocaleString('pt-BR')}
-                  </button>
-                ))}
-              </div>
-
-              <div
-                className="preview-panel"
-                id={PAGE_PANEL_ID}
-                role="tabpanel"
-                aria-label={
-                  selectedPageData
-                    ? `Texto da página ${selectedPageData.pageNumber}`
-                    : 'Texto extraído'
-                }
-              >
-                {selectedPageData ? (
-                  <>
-                    <div className="preview-panel__head">
-                      <h3>Página {selectedPageData.pageNumber.toLocaleString('pt-BR')}</h3>
-                      <p className="preview-panel__meta">
-                        {selectedPageData.charCount.toLocaleString('pt-BR')}{' '}
-                        caracteres · {selectedLineCount.toLocaleString('pt-BR')}{' '}
-                        linhas
-                      </p>
-                    </div>
-                    {selectedPageData.text ? (
-                      <pre className="preview-text">{selectedPageData.text}</pre>
-                    ) : (
-                      <p className="preview-empty">
-                        Nenhum texto extraído nesta página.
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <p className="preview-empty">
-                    Selecione uma página para inspecionar o texto.
-                  </p>
-                )}
-              </div>
-            </section>
-          </div>
-        )}
-
         <aside className="spike-note">
-          <strong>Critérios do Spike 7.3.</strong> Testar com 5 PDFs reais:
-          acórdão nativo, capítulo em duas colunas com notas de rodapé, lei, livro
-          com mais de 300 páginas e um escaneado. A aprovação exige nenhuma perda
-          de texto nos nativos, notas de rodapé identificáveis e livro grande
-          processado sem travar a interface.
+          <strong>Critérios dos Spikes 7.9b e 7.4.</strong> O parser precisa ser
+          determinístico, sem inferência por IA, e manter a hierarquia do texto
+          legal. A exportação deve gerar arquivos válidos, com as regras básicas
+          da ABNT, sem depender de servidor.
         </aside>
       </main>
     </div>
