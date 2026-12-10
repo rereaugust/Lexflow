@@ -1,0 +1,7 @@
+{
+  "functions": {
+    "api/gemini-spike.ts": {
+      "maxDuration": 60
+    }
+  }
+}
