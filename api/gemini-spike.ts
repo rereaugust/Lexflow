@@ -499,6 +499,7 @@ async function runOcr(payload: SpikePayload, apiKey: string) {
   }
 }
 const GEMINI_TIMEOUT_MS = 25000;
+
 export default async function handler(
   req: SpikeRequest,
   res: SpikeResponse,
