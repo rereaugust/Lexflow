@@ -10,12 +10,12 @@
 export const maxDuration = 60
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta'
-const CHAT_MODEL = 'gemini-2.5-flash'
+const CHAT_MODEL = 'gemini-3.5-flash-lite'
 const EMBEDDING_MODELS = ['gemini-embedding-001', 'text-embedding-004'] as const
-const EMBEDDING_DIMENSIONS = 768
-const MAX_TEXT_LENGTH = 20_000
+const EMBEDDILENGTH = 20_000
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024
-const GEMINI_TIMEOUT_MS = 55_000
+const GEMINI_TIMEONG_DIMENSIONS = 768
+const MAX_TEXT_UT_MS = 55_000
 
 type SpikeMode = 'embedding' | 'json' | 'ocr'
 
